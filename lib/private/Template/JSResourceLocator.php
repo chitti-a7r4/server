@@ -16,13 +16,30 @@ use OCP\IConfig;
 use Psr\Log\LoggerInterface;
 
 class JSResourceLocator extends ResourceLocator {
+	/** @var array<string, true> web paths of modulepreload targets collected from manifests */
+	protected array $manifestPreloads = [];
+	/** @var array<string, true> web paths of manifest stylesheets collected from manifests */
+	protected array $manifestCss = [];
+
 	public function __construct(
 		LoggerInterface $logger,
 		IConfig $config,
 		protected JSCombiner $jsCombiner,
 		protected IAppManager $appManager,
+		protected AssetsManifest $assetsManifest,
 	) {
 		parent::__construct($logger, $config);
+	}
+
+	/**
+	 * Preloads and stylesheets collected from assets manifests while resolving
+	 * scripts. Paths are web root relative (e.g. dist/...).
+	 */
+	public function getManifestAssets(): array {
+		return [
+			'preloads' => array_keys($this->manifestPreloads),
+			'css' => array_keys($this->manifestCss),
+		];
 	}
 
 	#[\Override]
@@ -66,6 +83,7 @@ class JSResourceLocator extends ResourceLocator {
 			|| $this->appendScriptIfExist($this->serverroot, $theme_dir . $resource)
 			|| $this->appendScriptIfExist($this->serverroot, $resource)
 			|| $this->appendScriptIfExist($this->serverroot, $theme_dir . "dist/$app-$scriptName")
+			|| $this->appendFromManifest($app . '-' . $scriptName . '.mjs')
 			|| $this->appendScriptIfExist($this->serverroot, "dist/$app-$scriptName")
 			|| $this->appendScriptIfExist($appRoot, $resource, $appWebRoot)
 			|| $this->cacheAndAppendCombineJsonIfExist($this->serverroot, $resource . '.json')
@@ -73,6 +91,7 @@ class JSResourceLocator extends ResourceLocator {
 			|| $this->appendScriptIfExist($this->serverroot, $theme_dir . 'core/' . $resource)
 			|| $this->appendScriptIfExist($this->serverroot, 'core/' . $resource)
 			|| $this->appendScriptIfExist($this->serverroot, $theme_dir . "dist/core-$scriptName")
+			|| $this->appendFromManifest('core-' . $scriptName . '.mjs')
 			|| $this->appendScriptIfExist($this->serverroot, "dist/core-$scriptName")
 			|| $this->cacheAndAppendCombineJsonIfExist($this->serverroot, 'core/' . $resource . '.json')
 		) {
@@ -101,6 +120,33 @@ class JSResourceLocator extends ResourceLocator {
 	protected function appendScriptIfExist(string $root, string $file, ?string $webRoot = null): bool {
 		if (!$this->appendIfExist($root, $file . '.mjs', $webRoot)) {
 			return $this->appendIfExist($root, $file . '.js', $webRoot);
+		}
+		return true;
+	}
+
+	/**
+	 * Resolve a dist entry through the server assets manifest and append it,
+	 * collecting its preloads and stylesheets.
+	 * Returns false when no manifest covers the entry, so the caller falls
+	 * back to the regular file probes.
+	 */
+	protected function getAssetsManifestPath(): string {
+		return $this->serverroot . '/dist/assets-manifest.json';
+	}
+
+	protected function appendFromManifest(string $entryFile): bool {
+		$manifestPath = $this->getAssetsManifestPath();
+		$closure = $this->assetsManifest->resolveEntry($manifestPath, $entryFile);
+		if ($closure === null) {
+			return false;
+		}
+
+		$this->append($this->serverroot, 'dist/' . $entryFile, null, false);
+		foreach ($closure['preloads'] as $preload) {
+			$this->manifestPreloads['dist/' . $preload] = true;
+		}
+		foreach ($closure['css'] as $css) {
+			$this->manifestCss['dist/' . $css] = true;
 		}
 		return true;
 	}

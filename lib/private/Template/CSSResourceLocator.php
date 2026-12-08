@@ -20,6 +20,7 @@ class CSSResourceLocator extends ResourceLocator {
 		LoggerInterface $logger,
 		IConfig $config,
 		protected IAppManager $appManager,
+		protected AssetsManifest $assetsManifest,
 	) {
 		parent::__construct($logger, $config);
 	}
@@ -32,10 +33,17 @@ class CSSResourceLocator extends ResourceLocator {
 		}
 		$app = $parts[0];
 		$filename = $parts[array_key_last($parts)];
+		// Entry-point css generated for a manifest entry is emitted with the
+		// manifest CSS and must not be appended again here
 		if ($this->appendIfExist($this->serverroot, $resource . '.css')
 			|| $this->appendIfExist($this->serverroot, 'core/' . $resource . '.css')
-			|| $this->appendIfExist($this->serverroot, 'dist/' . $app . '-' . $filename . '.css')
 		) {
+			return;
+		}
+		if ($this->isManifestEntry($app . '-' . $filename . '.mjs')) {
+			return;
+		}
+		if ($this->appendIfExist($this->serverroot, 'dist/' . $app . '-' . $filename . '.css')) {
 			return;
 		}
 		try {
@@ -56,6 +64,11 @@ class CSSResourceLocator extends ResourceLocator {
 		$app_path = realpath($app_path);
 
 		$this->append($app_path, join('/', array_slice($parts, 1)) . '.css', $app_url);
+	}
+
+	protected function isManifestEntry(string $entryFile): bool {
+		$manifestPath = $this->serverroot . '/dist/assets-manifest.json';
+		return isset($this->assetsManifest->getEntryFiles($manifestPath)[$entryFile]);
 	}
 
 	#[\Override]

@@ -106,6 +106,32 @@ class TemplateFunctionsTest extends \Test\TestCase {
 		]);
 	}
 
+	public function testEmitScriptLoadingTagsWithManifestPreloads(): void {
+		// modulepreload tags come before the script tags
+		$pattern = '/<link rel="modulepreload" nonce="[^"]+" href="\\/dist\\/some-main\\.mjs\\?v=ab123cd">\n'
+			. '<link rel="modulepreload" nonce="[^"]+" href="\\/dist\\/other-entry\\.mjs\\?v=ab123cd">\n'
+			. '.*<script[^>]+src="\\/dist\\/some-main\\.mjs\\?v=ab123cd"/s';
+
+		$this->expectOutputRegex($pattern);
+		emit_script_loading_tags([
+			'jsfiles' => ['/dist/some-main.mjs?v=ab123cd'],
+			'manifest_preloads' => ['/dist/some-main.mjs?v=ab123cd', '/dist/other-entry.mjs?v=ab123cd'],
+		]);
+	}
+
+	public function testEmitCssLoadingTagsWithManifestCss(): void {
+		$pattern = '/<link rel="stylesheet" href="server\.css">\n'
+			. '<link rel="stylesheet" href="\\/dist\\/manifest\.css\\?v=ab123cd">\n'
+			. '<link rel="stylesheet" href="print\.css" media="print">\n/';
+
+		$this->expectOutputRegex($pattern);
+		emit_css_loading_tags([
+			'cssfiles' => ['server.css'],
+			'manifest_css' => ['/dist/manifest.css?v=ab123cd'],
+			'printcssfiles' => ['print.css'],
+		]);
+	}
+
 	// ---------------------------------------------------------------------------
 	// Test relative_modified_date with dates only
 	// ---------------------------------------------------------------------------

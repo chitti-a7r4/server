@@ -87,10 +87,8 @@ class TemplateLayout {
 
 				$this->initialState->provideInitialState('unified-search', 'min-search-length', $this->appConfig->getValueInt(Application::APP_ID, ConfigLexicon::UNIFIED_SEARCH_MIN_SEARCH_LENGTH));
 				Util::addScript('core', 'unified-search', 'core');
-				Util::addStyle('core', 'unified-search');
 
 				Util::addScript('core', 'appmenu', 'core');
-				Util::addStyle('core', 'appmenu');
 
 				// Set logo link target
 				$logoUrl = $this->config->getSystemValueString('logo_url', '');
@@ -258,6 +256,26 @@ class TemplateLayout {
 			$file = $info[2];
 			$page->append('jsfiles', $web . '/' . $file . $this->getVersionHashSuffix());
 		}
+
+		// Assets from the build manifest of resolved entries: preloads (entry
+		// only) and stylesheets of its import closure
+		$jsLocator = $this->jsLocator;
+		\assert($jsLocator !== null);
+		$manifestAssets = $jsLocator->getManifestAssets();
+		$manifestPreloads = [];
+		foreach ($manifestAssets['preloads'] as $file) {
+			// entries are preloaded with their cache-busted import-mapped URL
+			$manifestPreloads[] = \OC::$WEBROOT . '/' . $file . $this->getVersionHashSuffix();
+		}
+		$manifestCss = [];
+		foreach ($manifestAssets['css'] as $file) {
+			// chunk css names are content-hashed, no version suffix needed; the
+			// URL must match what the Vite runtime preloader computes, otherwise
+			// it re-adds the stylesheet on dynamic imports
+			$manifestCss[] = \OC::$WEBROOT . '/' . $file;
+		}
+		$page->assign('manifest_preloads', $manifestPreloads);
+		$page->assign('manifest_css', $manifestCss);
 
 		try {
 			$pathInfo = $this->request->getPathInfo();

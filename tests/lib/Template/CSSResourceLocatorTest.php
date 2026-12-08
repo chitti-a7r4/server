@@ -12,6 +12,7 @@ namespace Test\Template;
 use OC\AppConfig;
 use OC\Files\AppData\AppData;
 use OC\Files\AppData\Factory;
+use OC\Template\AssetsManifest;
 use OC\Template\CSSResourceLocator;
 use OCA\Theming\ThemingDefaults;
 use OCP\App\IAppManager;
@@ -56,9 +57,7 @@ class CSSResourceLocatorTest extends \Test\TestCase {
 			$this->logger,
 			$this->createMock(IConfig::class),
 			Server::get(IAppManager::class),
-			'theme',
-			['core' => 'map'],
-			['3rd' => 'party'],
+			new AssetsManifest($this->cacheFactory, $this->config),
 		);
 	}
 
@@ -119,5 +118,45 @@ class CSSResourceLocatorTest extends \Test\TestCase {
 		array_pop(\OC::$APPSROOTS);
 		unlink($new_apps_path_symlink);
 		$this->rrmdir($new_apps_path);
+	}
+
+	public function testDistCssCoveredByManifestIsSkipped(): void {
+		// app-main.mjs is a manifest entry, so its generated entry-point css must not be appended
+		$assetsManifest = $this->createMock(AssetsManifest::class);
+		$assetsManifest->method('getEntryFiles')->willReturn(['app-main.mjs' => true]);
+
+		$locator = new CSSResourceLocator(
+			$this->logger,
+			$this->createMock(IConfig::class),
+			Server::get(IAppManager::class),
+			$assetsManifest,
+		);
+		$locator->find(['app/js/main']);
+
+		$this->assertCount(0, $locator->getResources());
+	}
+
+	public function testDistCssNotCoveredByManifestIsFound(): void {
+		// create a real dist css file that the manifest does not cover
+		$distFile = \OC::$SERVERROOT . '/dist/testcssapp-test.css';
+		touch($distFile);
+		try {
+			$assetsManifest = $this->createMock(AssetsManifest::class);
+			$assetsManifest->method('getEntryFiles')->willReturn([]);
+
+			$locator = new CSSResourceLocator(
+				$this->logger,
+				$this->createMock(IConfig::class),
+				Server::get(IAppManager::class),
+				$assetsManifest,
+			);
+			$locator->find(['testcssapp/test']);
+
+			$resources = $locator->getResources();
+			$this->assertCount(1, $resources);
+			$this->assertSame('dist/testcssapp-test.css', $resources[0][2]);
+		} finally {
+			unlink($distFile);
+		}
 	}
 }
