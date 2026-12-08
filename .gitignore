@@ -185,3 +185,4 @@ core/js/mimetypelist.js
 /cypress
 
 /.direnv
+dist/assets-manifest.json
