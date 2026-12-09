@@ -12,10 +12,15 @@ namespace OC\User\Directory;
 use NCU\User\Directory\AccountStatus;
 use NCU\User\Directory\AlreadyAssignedException;
 use NCU\User\Directory\IDirectoryEntry;
+use NCU\User\Directory\ImportResult;
 use NCU\User\Directory\IUserDirectory;
+use NCU\User\Directory\NewDirectoryEntry;
 use OCP\Cache\CappedMemoryCache;
 use OCP\Config\IUserConfig;
+use OCP\Config\ValueType;
 use OCP\DB\Exception;
+use OCP\DB\QueryBuilder\IQueryBuilder;
+use OCP\Snowflake\ISnowflakeGenerator;
 use Override;
 
 class UserDirectory implements IUserDirectory {
@@ -31,6 +36,7 @@ class UserDirectory implements IUserDirectory {
 	public function __construct(
 		private readonly DirectoryEntryRepository $repository,
 		private readonly IUserConfig $userConfig,
+		private readonly ISnowflakeGenerator $snowflakeGenerator,
 	) {
 		$this->byUid = new CappedMemoryCache();
 		$this->byIdentifier = new CappedMemoryCache();
@@ -145,17 +151,7 @@ class UserDirectory implements IUserDirectory {
 			throw new AlreadyAssignedException('External reference ' . $externalRef . ' of backend ' . $backendId . ' is already assigned');
 		}
 
-		$entry = new DirectoryEntry();
-		$entry->uid = $legacyUid;
-		$entry->uidLower = mb_strtolower($legacyUid);
-		$entry->identifier = $identifier;
-		$entry->identifierLower = mb_strtolower($identifier);
-		$entry->backend = $backendId;
-		$entry->externalId = $externalId;
-		$entry->externalRef = $externalRef;
-		$entry->externalRefHash = $externalRef === null ? null : $this->hashExternalRef($backendId, $externalRef);
-		$entry->displayName = $displayName;
-		$entry->home = $home === '' ? null : $home;
+		$entry = $this->newEntry($backendId, new NewDirectoryEntry($externalId, $legacyUid, $displayName, $identifier, $externalRef, $home));
 
 		try {
 			$this->repository->insert($entry);
@@ -325,8 +321,155 @@ class UserDirectory implements IUserDirectory {
 	}
 
 	#[Override]
-	public function getByBackend(string $backendId, ?int $limit = null, ?int $offset = null, ?string $externalIdPrefix = null): array {
-		return $this->repository->findByBackend($backendId, $limit, $offset, $externalIdPrefix);
+	public function getByBackend(string $backendId, int $limit, ?string $afterId = null, ?string $externalIdPrefix = null): array {
+		return $this->repository->findByBackend($backendId, $limit, $afterId, $externalIdPrefix);
+	}
+
+	/**
+	 * @param \NCU\User\Directory\NewDirectoryEntry[] $entries
+	 */
+	#[Override]
+	public function import(string $backendId, array $entries): ImportResult {
+		$externalIds = array_map(static fn (NewDirectoryEntry $entry): string => $entry->externalId, $entries);
+		if (count(array_unique($externalIds)) !== count($externalIds)) {
+			throw new \InvalidArgumentException('External ids of imported users must be unique');
+		}
+
+		$imported = [];
+		$conflicts = [];
+		foreach (array_chunk($entries, IQueryBuilder::MAX_IN_PARAMETERS) as $batch) {
+			$this->importBatch($backendId, $batch, $imported, $conflicts);
+		}
+
+		$this->byUid->clear();
+		$this->byIdentifier->clear();
+		$this->byExternalId->clear();
+		return new ImportResult($imported, $conflicts);
+	}
+
+	/**
+	 * @param non-empty-list<NewDirectoryEntry> $batch
+	 * @param array<string, DirectoryEntry> $imported
+	 * @param array<string, ?DirectoryEntry> $conflicts
+	 */
+	private function importBatch(string $backendId, array $batch, array &$imported, array &$conflicts): void {
+		$entries = array_map(fn (NewDirectoryEntry $new): DirectoryEntry => $this->newEntry($backendId, $new), $batch);
+		$names = [];
+		$refHashes = [];
+		foreach ($entries as $entry) {
+			$names[$entry->uidLower] = true;
+			$names[$entry->identifierLower] = true;
+			if ($entry->externalRefHash !== null) {
+				$refHashes[$entry->externalRefHash] = true;
+			}
+		}
+
+		$byName = [];
+		foreach ($this->repository->findByUidsOrIdentifiers(array_keys($names)) as $existing) {
+			$byName[$existing->uidLower] = $existing;
+			$byName[$existing->identifierLower] = $existing;
+		}
+		$byExternalId = [];
+		$externalIds = array_map(static fn (DirectoryEntry $entry): string => $entry->externalId, $entries);
+		foreach ($this->repository->findByExternalIds($backendId, $externalIds) as $existing) {
+			$byExternalId[$existing->externalId] = $existing;
+		}
+		$byRefHash = [];
+		foreach ($this->repository->findByExternalRefHashes(array_keys($refHashes)) as $existing) {
+			$byRefHash[(string)$existing->externalRefHash] = $existing;
+		}
+
+		$available = [];
+		$takenNames = [];
+		$takenRefHashes = [];
+		foreach ($entries as $entry) {
+			$existing = $byName[$entry->uidLower] ?? $byName[$entry->identifierLower]
+				?? $byExternalId[$entry->externalId]
+				?? ($entry->externalRefHash === null ? null : $byRefHash[$entry->externalRefHash] ?? null);
+			if ($existing instanceof DirectoryEntry) {
+				$conflicts[$entry->externalId] = $existing;
+				continue;
+			}
+			if (isset($takenNames[$entry->uidLower]) || isset($takenNames[$entry->identifierLower])
+				|| ($entry->externalRefHash !== null && isset($takenRefHashes[$entry->externalRefHash]))) {
+				$conflicts[$entry->externalId] = null;
+				continue;
+			}
+			$takenNames[$entry->uidLower] = true;
+			$takenNames[$entry->identifierLower] = true;
+			if ($entry->externalRefHash !== null) {
+				$takenRefHashes[$entry->externalRefHash] = true;
+			}
+			$available[] = $entry;
+		}
+		if ($available === []) {
+			return;
+		}
+
+		$uids = array_map(static fn (DirectoryEntry $entry): string => $entry->uid, $available);
+		$emails = $this->userConfig->getValuesByUsers('settings', 'email', ValueType::STRING, $uids);
+		$enabled = $this->userConfig->getValuesByUsers('core', 'enabled', ValueType::STRING, $uids);
+		$rows = [];
+		foreach ($available as $entry) {
+			$entry->id = $this->snowflakeGenerator->nextId();
+			$rows[] = [
+				'entry' => $entry,
+				'email' => $emails[$entry->uid] ?? null,
+				'status' => DirectoryEntryRepository::statusFromPreference($enabled[$entry->uid] ?? null),
+			];
+		}
+
+		try {
+			$this->repository->insertAll($rows);
+		} catch (Exception $exception) {
+			if ($exception->getReason() !== Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION) {
+				throw $exception;
+			}
+			$this->importOneByOne($available, $imported, $conflicts);
+			return;
+		}
+
+		foreach ($available as $entry) {
+			$imported[$entry->externalId] = $entry;
+		}
+	}
+
+	/**
+	 * Import entries one at a time, when users were added concurrently to a batch
+	 *
+	 * @param list<DirectoryEntry> $entries
+	 * @param array<string, DirectoryEntry> $imported
+	 * @param array<string, ?DirectoryEntry> $conflicts
+	 */
+	private function importOneByOne(array $entries, array &$imported, array &$conflicts): void {
+		foreach ($entries as $entry) {
+			try {
+				$imported[$entry->externalId] = $this->assign($entry->backend, $entry->externalId, $entry->uid, $entry->displayName, $entry->identifier, $entry->externalRef, $entry->home);
+			} catch (AlreadyAssignedException) {
+				$conflicts[$entry->externalId] = $this->getByExternalId($entry->backend, $entry->externalId)
+					?? $this->repository->findByUidOrIdentifier($entry->uid)[0]
+					?? $this->repository->findByUidOrIdentifier($entry->identifier)[0]
+					?? ($entry->externalRef === null ? null : $this->getByExternalRef($entry->backend, $entry->externalRef));
+			}
+		}
+	}
+
+	private function newEntry(string $backendId, NewDirectoryEntry $new): DirectoryEntry {
+		$identifier = $new->identifier ?? $new->legacyUid;
+		$externalRef = $new->externalRef === '' ? null : $new->externalRef;
+
+		$entry = new DirectoryEntry();
+		$entry->uid = $new->legacyUid;
+		$entry->uidLower = mb_strtolower($new->legacyUid);
+		$entry->identifier = $identifier;
+		$entry->identifierLower = mb_strtolower($identifier);
+		$entry->backend = $backendId;
+		$entry->externalId = $new->externalId;
+		$entry->externalRef = $externalRef;
+		$entry->externalRefHash = $externalRef === null ? null : $this->hashExternalRef($backendId, $externalRef);
+		$entry->displayName = $new->displayName;
+		$entry->home = $new->home === '' ? null : $new->home;
+		return $entry;
 	}
 
 	#[Override]
