@@ -203,6 +203,40 @@ class UserDirectory implements IUserDirectory {
 	}
 
 	#[Override]
+	public function reassign(IDirectoryEntry $entry, string $backendId, string $externalId, ?string $externalRef = null): DirectoryEntry {
+		$entry = $this->getOwnEntry($entry);
+		$existing = $this->getByExternalId($backendId, $externalId);
+		if ($existing instanceof DirectoryEntry && $existing->getId() !== $entry->getId()) {
+			throw new AlreadyAssignedException('External id ' . $externalId . ' of backend ' . $backendId . ' is already assigned');
+		}
+		$externalRef = $externalRef === '' ? null : $externalRef;
+		if ($externalRef !== null) {
+			$existing = $this->getByExternalRef($backendId, $externalRef);
+			if ($existing instanceof DirectoryEntry && $existing->getId() !== $entry->getId()) {
+				throw new AlreadyAssignedException('External reference ' . $externalRef . ' of backend ' . $backendId . ' is already assigned');
+			}
+		}
+
+		$previousKey = $this->externalIdKey($entry->backend, $entry->externalId);
+		$entry->backend = $backendId;
+		$entry->externalId = $externalId;
+		$entry->externalRef = $externalRef;
+		$entry->externalRefHash = $externalRef === null ? null : $this->hashExternalRef($backendId, $externalRef);
+		try {
+			$this->repository->update($entry);
+		} catch (Exception $exception) {
+			if ($exception->getReason() === Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION) {
+				throw new AlreadyAssignedException('External id ' . $externalId . ' or reference of backend ' . $backendId . ' is already assigned', 0, $exception);
+			}
+			throw $exception;
+		}
+
+		$this->byExternalId->remove($previousKey);
+		$this->cache($entry);
+		return $entry;
+	}
+
+	#[Override]
 	public function setIdentifier(IDirectoryEntry $entry, string $identifier): DirectoryEntry {
 		$entry = $this->getOwnEntry($entry);
 		if ($identifier === '') {
@@ -282,6 +316,20 @@ class UserDirectory implements IUserDirectory {
 	}
 
 	#[Override]
+	public function unassignAll(string $backendId): int {
+		$count = $this->repository->deleteByBackend($backendId);
+		$this->byUid->clear();
+		$this->byIdentifier->clear();
+		$this->byExternalId->clear();
+		return $count;
+	}
+
+	#[Override]
+	public function getByBackend(string $backendId, ?int $limit = null, ?int $offset = null, ?string $externalIdPrefix = null): array {
+		return $this->repository->findByBackend($backendId, $limit, $offset, $externalIdPrefix);
+	}
+
+	#[Override]
 	public function search(string $backendId, string $pattern, ?int $limit = null, ?int $offset = null, bool $matchEmail = true): array {
 		return $this->repository->search($backendId, $pattern, $limit, $offset, $matchEmail);
 	}
@@ -292,8 +340,8 @@ class UserDirectory implements IUserDirectory {
 	}
 
 	#[Override]
-	public function count(string $backendId): int {
-		return $this->repository->countByBackend($backendId);
+	public function count(string $backendId, ?string $externalIdPrefix = null): int {
+		return $this->repository->countByBackend($backendId, $externalIdPrefix);
 	}
 
 	/**
