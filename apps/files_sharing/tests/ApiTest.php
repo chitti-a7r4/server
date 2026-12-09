@@ -9,7 +9,6 @@
 namespace OCA\Files_Sharing\Tests;
 
 use OC\Core\AppInfo\ConfigLexicon;
-use OC\Files\Cache\Scanner;
 use OC\Files\FileInfo;
 use OC\Files\Filesystem;
 use OC\Files\Storage\Temporary;
