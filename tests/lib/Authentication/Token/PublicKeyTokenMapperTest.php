@@ -176,6 +176,28 @@ class PublicKeyTokenMapperTest extends TestCase {
 		$this->assertSame(8, $this->getNumberOfTokens());
 	}
 
+	public function testInvalidateExpiredKeepsOAuthTokens(): void {
+		$this->insertTokenWithExpiry('oauth', IToken::PERMANENT_TOKEN, $this->time - 60 * 60 * 24 * 10);
+		$tokenId = $this->dbConnection->lastInsertId('authtoken');
+
+		$qb = $this->dbConnection->getQueryBuilder();
+		$qb->insert('oauth2_access_tokens')->values([
+			'token_id' => $qb->createNamedParameter($tokenId, IQueryBuilder::PARAM_INT),
+			'client_id' => $qb->createNamedParameter(1, IQueryBuilder::PARAM_INT),
+			'hashed_code' => $qb->createNamedParameter('test-invalidate-expired'),
+			'encrypted_token' => $qb->createNamedParameter(''),
+		])->executeStatement();
+
+		try {
+			$this->assertSame(0, $this->mapper->invalidateExpired($this->time - 60 * 60 * 24 * 7));
+		} finally {
+			$qb = $this->dbConnection->getQueryBuilder();
+			$qb->delete('oauth2_access_tokens')
+				->where($qb->expr()->eq('hashed_code', $qb->createNamedParameter('test-invalidate-expired')))
+				->executeStatement();
+		}
+	}
+
 	public function testInvalidateLastUsedBefore(): void {
 		$before = $this->time - 60 * 2; // Two minutes
 
